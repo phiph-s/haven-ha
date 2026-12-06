@@ -327,6 +327,41 @@ def test_comfort_temperature_and_hysteresis_follow():
     assert commands == {}
 
 
+def test_comfort_temperature_does_not_move_setpoint_past_the_throttle():
+    """TRV602Z im Preset Komfort übernimmt die Komfort-Temperatur sofort als Sollwert. Schwankt der Raum
+    (verschobener Sollwert, ``target``), darf das weder das Raumziel verstellen noch hin- und herspringen."""
+    o = opts(calibration="target")
+    caps = ht.trv_caps(TRV602Z_FULL)
+    dev = {"local_temperature": 26.4, "current_heating_setpoint": 23.0, "preset": "comfort",
+           "comfort_temperature": 23.0, "hysteresis": "comfort"}
+
+    def apply(values):
+        dev.update(values)
+        if "comfort_temperature" in values and dev["preset"] == "comfort":
+            dev["current_heating_setpoint"] = values["comfort_temperature"]
+
+    st = ht.HeatingState(target=21.0)
+    now = T0
+    rooms = [24.6, 24.9, 24.4, 25.0, 24.5, 24.9, 24.3, 25.1]
+    events_all, setpoints = [], []
+    for i in range(48):
+        room = rooms[i % len(rooms)]
+        t = ht.TrvInput(caps, ht.trv_reading(dict(dev), caps), "TRV")
+        st, commands, events = run(o, st, inputs(now=now, trvs={A: t}, sensors={"sensor.salon_temperature": room}))
+        events_all += events
+        if A in commands:
+            apply(commands[A])
+        setpoints.append(dev["current_heating_setpoint"])
+        # Komfort-Temperatur und Sollwert gehen nie auseinander
+        assert dev["comfort_temperature"] == dev["current_heating_setpoint"]
+        now += 75
+    assert not [e for e in events_all if e.startswith("manual_")], events_all
+    assert st.target == 21.0 and st.mode == "heat"
+    # gedrosselt: in einer Stunde höchstens wenige Wechsel, kein Pendeln im Sekundentakt
+    changes = sum(1 for a, b in zip(setpoints, setpoints[1:]) if a != b)
+    assert changes <= 6, setpoints
+
+
 def test_detects_whether_reported_temperature_includes_calibration():
     o = opts()
     # Gerät A meldet kalibriert: nach -4 springt die Messung von 24 auf 20
@@ -781,6 +816,22 @@ def test_display_setpoint_sets_room_target():
     assert events == ["display_target:23.0"] and st.target == 23.0 and st.mode == "heat"
     assert st.changed_at == T0 + 300
     assert commands == {A: {"current_heating_setpoint": 23.0}, B: {"current_heating_setpoint": 23.0}}
+
+
+def test_display_operation_takes_back_released_trvs():
+    # TRV läuft im eigenen Wochenplan (freigegeben); jemand stellt am Display um: Haven übernimmt es wieder
+    o = dopts()
+    st, _, _ = run(o, ht.HeatingState(target=21.0), dinp())
+    st, _, events = run(o, st, dinp(now=T0 + 100, trvs={A: trv(20.0, 25.5, mode="auto")}))
+    assert events == ["released:auto"] and st.trvs[A].released_at is not None
+    # ohne Bedienung bleibt es frei
+    st, commands, _ = run(o, st, dinp(now=T0 + 200, trvs={A: trv(20.0, 25.5, mode="auto")}))
+    assert A not in commands
+    st, commands, events = run(o, st, dinp(now=T0 + 300, display=disp(setpoint=19.0),
+                                          trvs={A: trv(20.0, 25.5, mode="auto")}))
+    assert "display_target:19.0" in events and "resume_display" in events
+    assert st.trvs[A].released_at is None
+    assert commands[A]["preset"] == "comfort" and commands[A]["current_heating_setpoint"] == 19.0
 
 
 def test_display_setpoint_switches_preset_room_to_heat():

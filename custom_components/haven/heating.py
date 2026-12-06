@@ -505,6 +505,7 @@ class TrvMemo:
     released_at: float | None = None  # am Gerät auf eigene Steuerung gestellt, Haven hält still
     released_mode: str | None = None
     release_until: float | None = None  # Ventil offen: so lange, dann übernimmt Haven wieder
+    sent_comfort: float | None = None  # zuletzt gesendete Komfort-Temperatur (das Gerät übernimmt sie als Sollwert)
     sent_comfort_at: float | None = None
     sent_hysteresis_at: float | None = None
     # nur Displays: Preset und Eco-Temperatur
@@ -784,6 +785,7 @@ def observe(options: dict[str, Any], state: HeatingState, inputs: HeatingInputs)
                 and not mode_changed
                 and not _same(r.setpoint, memo.sent_setpoint)
                 and not _same(r.setpoint, memo.prev_sent_setpoint)
+                and not (_recent(memo.sent_comfort_at, now) and _same(r.setpoint, memo.sent_comfort))
                 and (caps.mode_prop is None or r.mode == caps.on_value)
                 and not (memo.sent_mode_at is not None and now - memo.sent_mode_at < MODE_SETTLE)
                 and pause_reason(options, new) is None
@@ -801,7 +803,18 @@ def observe(options: dict[str, Any], state: HeatingState, inputs: HeatingInputs)
             memo.seen_mode = r.mode
     for gone in [k for k in new.trvs if k not in inputs.trvs]:
         new.trvs.pop(gone)
+    before = len(events)
     _observe_display(options, new, inputs, events)
+    if any(e.startswith("display_") for e in events[before:]):
+        # Bedienung am Display gilt für den ganzen Raum: am Gerät freigegebene TRVs (Wochenplan, Ventil offen)
+        # übernimmt Haven wieder, wie bei jeder Bedienung in der App.
+        resumed = False
+        for memo in new.trvs.values():
+            if memo.released_at is not None:
+                _resume(memo)
+                resumed = True
+        if resumed:
+            events.append("resume_display")
     if new.mode == "off" and new.window_override:
         new.window_override = False  # Raum aus: die nächste Öffnung pausiert wieder
         events.append("window_override_end")
@@ -1085,10 +1098,23 @@ def plan(
             values[caps.calibration] = 0.0
             memo.sent_calibration, memo.sent_calibration_at = 0.0, now
         # Komfort-Temperatur und Ventilverhalten (selten, nur bei Abweichung)
-        if p.comfort_temp is not None and caps.comfort_temp and not _same(r.comfort_temp, p.comfort_temp):
-            if memo.sent_comfort_at is None or now - memo.sent_comfort_at >= RESEND:
-                values[caps.comfort_temp] = p.comfort_temp
-                memo.sent_comfort_at = now
+        if p.comfort_temp is not None and caps.comfort_temp:
+            # Im Preset Komfort übernimmt das Gerät die Komfort-Temperatur sofort als Sollwert. Sie folgt deshalb
+            # dem Sollwert, den das Gerät gerade bekommt oder hat, nicht dem (gedrosselten) Wunsch: sonst
+            # verstellte sie den Sollwert an der Drosselung vorbei, und Haven hielte das für Bedienung am Gerät.
+            comfort = values.get(caps.setpoint)
+            if comfort is None:
+                fresh = memo.sent_setpoint_at is not None and now - memo.sent_setpoint_at < RESEND
+                comfort = memo.sent_setpoint if fresh and memo.sent_setpoint is not None else r.setpoint
+            if comfort is None:
+                comfort = p.comfort_temp
+            if not _same(r.comfort_temp, comfort) and (
+                memo.sent_comfort_at is None
+                or now - memo.sent_comfort_at >= RESEND
+                or not _same(comfort, memo.sent_comfort)
+            ):
+                values[caps.comfort_temp] = comfort
+                memo.sent_comfort, memo.sent_comfort_at = comfort, now
         if p.hysteresis is not None and caps.hysteresis and r.hysteresis is not None and r.hysteresis != p.hysteresis:
             if memo.sent_hysteresis_at is None or now - memo.sent_hysteresis_at >= RESEND:
                 values[caps.hysteresis] = p.hysteresis
